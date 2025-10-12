@@ -8,7 +8,7 @@ import csv
 from pathlib import Path
 from urllib.parse import urljoin
 import traceback
-from typing import List, TypedDict
+from typing import List, TypedDict, Dict, Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
@@ -75,6 +75,392 @@ def resize_image_if_needed(image_path: Path, max_dimension: int = 2000):
                 img.save(image_path)
     except Exception as e:
         print(f"Warning: Could not resize image {image_path}. Error: {e}")
+
+def find_elements_with_attribute_text_detailed(html: str, text: str) -> List[Dict[str, Any]]:
+    
+    if not html or not text:
+        return []
+        
+    soup = BeautifulSoup(html, 'html.parser')
+    matching_elements = []
+    text_lower = text.lower()
+
+    for element in soup.find_all(True):
+        if not hasattr(element, 'attrs') or not element.attrs:
+            continue
+            
+        matched_attributes = []
+        
+        for attr_name, attr_value in element.attrs.items():
+            try:
+                if attr_value is None:
+                    continue
+                    
+                # Convert list attributes to string
+                if isinstance(attr_value, list):
+                    attr_value_str = ' '.join(str(v) for v in attr_value)
+                else:
+                    attr_value_str = str(attr_value)
+                
+                # Check for matches
+                name_match = text_lower in attr_name.lower()
+                value_match = text_lower in attr_value_str.lower()
+                
+                if name_match or value_match:
+                    matched_attributes.append({
+                        'name': attr_name,
+                        'value': attr_value_str,
+                        'name_match': name_match,
+                        'value_match': value_match
+                    })
+                    
+            except (AttributeError, TypeError):
+                continue
+        
+        if matched_attributes:
+            # Generate useful selectors
+            selectors = []
+            
+            # ID selector
+            if element.get('id'):
+                selectors.append(f"#{element['id']}")
+            
+            # Class selector
+            if element.get('class'):
+                classes = element['class'] if isinstance(element['class'], list) else [element['class']]
+                # Convert all class values to strings
+                class_strings = [str(cls) for cls in classes]
+                selectors.append(f".{'.'.join(class_strings)}")
+            
+            # Tag selector
+            selectors.append(element.name)
+            
+            # Attribute selectors for matched attributes
+            for attr in matched_attributes:
+                if attr['name'] in ['id', 'class']:
+                    continue  # Already handled above
+                selectors.append(f"{element.name}[{attr['name']}*='{attr['value'][:20]}']")
+            
+            matching_elements.append({
+                'element_html': str(element),
+                'tag_name': element.name,
+                'matched_attributes': matched_attributes,
+                'suggested_selectors': selectors[:3],  # Top 3 most useful selectors
+                'all_attributes': dict(element.attrs) if element.attrs else {}
+            })
+
+    return matching_elements
+
+def find_elements_with_text_live(page, text: str) -> List[Dict[str, Any]]:
+    """
+    Finds all elements on the LIVE page where any attribute name, value, or text content contains the given text.
+    This function works with dynamically rendered elements and conditional content.
+    
+    Parameters:
+        page: Playwright page object
+        text (str): The text to search for (case-insensitive).
+
+    Returns:
+        List[Dict]: A list of dictionaries containing element info, selectors, and interaction capabilities.
+    """
+    if not text:
+        return []
+    
+    # Escape the search text for JavaScript
+    escaped_text = text.replace('"', '\\"')
+    
+    # JavaScript function to search for elements comprehensively with fuzzy matching
+    js_search_script = f"""
+    (function() {{
+        const searchText = "{escaped_text}".toLowerCase();
+        const results = [];
+        
+        function normalizeText(text) {{
+            if (!text) return '';
+            return text.toLowerCase()
+                .replace(/[\\s_-]+/g, '')
+                .replace(/[^a-z0-9]/g, '');
+        }}
+        
+        function calculateMatchScore(searchNorm, targetNorm, originalTarget) {{
+            let score = 0;
+            
+            if (targetNorm === searchNorm) {{
+                score = 100;
+            }} else if (targetNorm.startsWith(searchNorm)) {{
+                score = 80;
+            }} else if (targetNorm.includes(searchNorm)) {{
+                score = 60;
+            }} else if (targetNorm.endsWith(searchNorm)) {{
+                score = 40;
+            }} else {{
+                return 0;
+            }}
+            
+            if (targetNorm.length === searchNorm.length) {{
+                score += 20;
+            }}
+            
+            if (originalTarget.includes(' ') && searchText.includes(' ')) {{
+                score += 10;
+            }}
+            
+            return Math.min(score, 100);
+        }}
+        
+        function generateSelector(element) {{
+            const selectors = [];
+            
+            // ID selector (highest priority)
+            if (element.id) {{
+                selectors.push('#' + element.id);
+            }}
+            
+            // Class selector
+            if (element.className && typeof element.className === 'string') {{
+                const classes = element.className.trim().split(/\\s+/).filter(c => c.length > 0);
+                if (classes.length > 0) {{
+                    selectors.push('.' + classes.join('.'));
+                }}
+            }}
+            
+            // Data attributes
+            for (let attr of element.attributes) {{
+                if (attr.name.startsWith('data-') && attr.value) {{
+                    selectors.push(`[${{attr.name}}="${{attr.value}}"]`);
+                }}
+            }}
+            
+            // Specific attribute selectors
+            ['name', 'type', 'role', 'aria-label'].forEach(attrName => {{
+                const value = element.getAttribute(attrName);
+                if (value) {{
+                    selectors.push(`[${{attrName}}="${{value}}"]`);
+                }}
+            }});
+            
+            // Text-based selector (for unique text)
+            const textContent = element.textContent?.trim();
+            if (textContent && textContent.length > 0 && textContent.length < 50) {{
+                selectors.push(`text="${{textContent}}"`);
+                selectors.push(`:has-text("${{textContent}}")`);
+            }}
+            
+            // Tag-based selector (lowest priority)
+            selectors.push(element.tagName.toLowerCase());
+            
+            return selectors;
+        }}
+        
+        function checkElement(element) {{
+            const matches = [];
+            const searchNormalized = normalizeText(searchText);
+            
+            // Check all attributes with fuzzy matching
+            for (let attr of element.attributes) {{
+                const attrNameNorm = normalizeText(attr.name);
+                const attrValueNorm = normalizeText(attr.value);
+                
+                const nameScore = calculateMatchScore(searchNormalized, attrNameNorm, attr.name);
+                const valueScore = calculateMatchScore(searchNormalized, attrValueNorm, attr.value);
+                
+                if (nameScore > 0 || valueScore > 0) {{
+                    matches.push({{
+                        type: 'attribute',
+                        name: attr.name,
+                        value: attr.value,
+                        nameMatch: nameScore > 0,
+                        valueMatch: valueScore > 0,
+                        nameScore: nameScore,
+                        valueScore: valueScore,
+                        maxScore: Math.max(nameScore, valueScore)
+                    }});
+                }}
+            }}
+            
+            // Check text content with fuzzy matching
+            const textContent = element.textContent?.trim() || '';
+            const innerText = element.innerText?.trim() || '';
+            
+            const textContentNorm = normalizeText(textContent);
+            const textContentScore = calculateMatchScore(searchNormalized, textContentNorm, textContent);
+            
+            if (textContentScore > 0) {{
+                matches.push({{
+                    type: 'textContent',
+                    value: textContent,
+                    match: true,
+                    score: textContentScore
+                }});
+            }}
+            
+            if (innerText !== textContent) {{
+                const innerTextNorm = normalizeText(innerText);
+                const innerTextScore = calculateMatchScore(searchNormalized, innerTextNorm, innerText);
+                
+                if (innerTextScore > 0) {{
+                    matches.push({{
+                        type: 'innerText', 
+                        value: innerText,
+                        match: true,
+                        score: innerTextScore
+                    }});
+                }}
+            }}
+            
+            // Check placeholder, value, and other common text properties with fuzzy matching
+            ['placeholder', 'value', 'title', 'alt', 'aria-label'].forEach(prop => {{
+                const value = element[prop] || element.getAttribute(prop);
+                if (value) {{
+                    const valueNorm = normalizeText(value);
+                    const propScore = calculateMatchScore(searchNormalized, valueNorm, value);
+                    
+                    if (propScore > 0) {{
+                        matches.push({{
+                            type: 'property',
+                            name: prop,
+                            value: value,
+                            match: true,
+                            score: propScore
+                        }});
+                    }}
+                }}
+            }});
+            
+            return matches;
+        }}
+        
+        // Get all elements in the document (including dynamically added ones)
+        const allElements = document.querySelectorAll('*');
+        
+        allElements.forEach((element, index) => {{
+            const matches = checkElement(element);
+            
+            if (matches.length > 0) {{
+                const rect = element.getBoundingClientRect();
+                const computedStyle = window.getComputedStyle(element);
+                
+                // Check visibility and interaction capabilities
+                const isVisible = (
+                    rect.width > 0 && 
+                    rect.height > 0 && 
+                    computedStyle.visibility !== 'hidden' && 
+                    computedStyle.display !== 'none' &&
+                    element.offsetParent !== null
+                );
+                
+                const isInteractive = (
+                    element.tagName.toLowerCase() in {{'button': 1, 'a': 1, 'input': 1, 'select': 1, 'textarea': 1}} ||
+                    element.onclick !== null ||
+                    element.getAttribute('onclick') ||
+                    element.getAttribute('href') ||
+                    computedStyle.cursor === 'pointer' ||
+                    element.hasAttribute('tabindex')
+                );
+                
+                const isClickable = (
+                    isInteractive ||
+                    element.addEventListener ||
+                    computedStyle.pointerEvents !== 'none'
+                );
+                
+                results.push({{
+                    index: index,
+                    tagName: element.tagName.toLowerCase(),
+                    matches: matches,
+                    selectors: generateSelector(element),
+                    isVisible: isVisible,
+                    isInteractive: isInteractive,
+                    isClickable: isClickable,
+                    position: {{
+                        x: Math.round(rect.x),
+                        y: Math.round(rect.y),
+                        width: Math.round(rect.width),
+                        height: Math.round(rect.height)
+                    }},
+                    styles: {{
+                        display: computedStyle.display,
+                        visibility: computedStyle.visibility,
+                        cursor: computedStyle.cursor,
+                        pointerEvents: computedStyle.pointerEvents
+                    }},
+                    textContent: element.textContent?.trim()?.substring(0, 100) || '',
+                    innerHTML: element.innerHTML?.substring(0, 200) || '',
+                    outerHTML: element.outerHTML?.substring(0, 300) || ''
+                }});
+            }}
+        }});
+        
+        // Sort by relevance (visible and interactive elements first, then by match quality)
+        results.sort((a, b) => {{
+            const maxMatchScoreA = Math.max(...a.matches.map(m => m.score || 0), 0);
+            const maxMatchScoreB = Math.max(...b.matches.map(m => m.score || 0), 0);
+            
+            const scoreA = (a.isVisible ? 10 : 0) + (a.isInteractive ? 5 : 0) + (a.isClickable ? 3 : 0) + (maxMatchScoreA / 10);
+            const scoreB = (b.isVisible ? 10 : 0) + (b.isInteractive ? 5 : 0) + (b.isClickable ? 3 : 0) + (maxMatchScoreB / 10);
+            return scoreB - scoreA;
+        }});
+        
+        return results;
+    }})();
+    """
+    
+    try:
+        # Execute the JavaScript and get results
+        results = page.evaluate(js_search_script)
+        
+        # Process and enhance results
+        processed_results = []
+        for result in results:
+            # Calculate priority score with match scores
+            priority_score = 0
+            if result['isVisible']:
+                priority_score += 10
+            if result['isInteractive']:
+                priority_score += 5
+            if result['isClickable']:
+                priority_score += 3
+            
+            # Add match quality score (scale down from 0-100 to 0-10 range)
+            match_scores = [match.get('score', 0) for match in result['matches']]
+            max_match_score = max(match_scores) if match_scores else 0
+            priority_score += max_match_score / 10  # 100 -> 10, 80 -> 8, 60 -> 6
+            
+            # Determine interaction capabilities
+            interaction_methods = []
+            if result['isClickable']:
+                interaction_methods.append('click')
+            if result['tagName'] in ['input', 'textarea']:
+                interaction_methods.append('fill')
+                interaction_methods.append('press')
+            if result['tagName'] == 'select':
+                interaction_methods.append('selectOption')
+            
+            processed_result = {
+                'element_index': result['index'],
+                'tag_name': result['tagName'],
+                'matches': result['matches'],
+                'suggested_selectors': result['selectors'][:5],  # Top 5 selectors
+                'is_visible': result['isVisible'],
+                'is_interactive': result['isInteractive'],
+                'is_clickable': result['isClickable'],
+                'position': result['position'],
+                'styles': result['styles'],
+                'interaction_methods': interaction_methods,
+                'text_content': result['textContent'],
+                'inner_html': result['innerHTML'],
+                'outer_html': result['outerHTML'],
+                'priority_score': priority_score,
+                'element_summary': f"{result['tagName']} ({'visible' if result['isVisible'] else 'hidden'}, {'interactive' if result['isInteractive'] else 'static'}) - {len(result['matches'])} matches",
+                'all_attributes': {}  # Keep compatibility with existing code
+            }
+            processed_results.append(processed_result)
+        
+        return processed_results
+        
+    except Exception as e:
+        print(f"Error in live element search: {e}")
+        return []
 
 # --- NEW: Cost Analysis Function ---
 def save_analysis_report(analysis_data: dict):
@@ -212,15 +598,80 @@ def agent_reasoning_node(state: AgentState) -> AgentState:
     # Add found element context to the history if available
     if state.get('found_element_context'):
         element_ctx = state['found_element_context']
-        history_text += f"\n\n🎯 IMPORTANT CONTEXT: Element found in previous step!"
-        history_text += f"\n• Target Text: '{element_ctx['text']}'"
-        history_text += f"\n• Nested Element: '{element_ctx['nested_element']}'"
+        history_text += f"\n\n🎯 COMPREHENSIVE ELEMENT SEARCH RESULTS FROM PREVIOUS STEP:"
+        history_text += f"\n• Search Text: '{element_ctx['text']}'"
+        history_text += f"\n• Total Matches Found: {element_ctx.get('total_matches', 0)}"
+        
+        # Add information about all found elements (sorted by priority with live analysis)
+        if element_ctx.get('all_elements'):
+            visible_elements = [e for e in element_ctx['all_elements'] if e.get('is_visible')]
+            interactive_elements = [e for e in element_ctx['all_elements'] if e.get('is_interactive')]
+            
+            history_text += f"\n• LIVE DOM ANALYSIS - All Found Elements (sorted by relevance):"
+            history_text += f"\n  📊 Summary: {len(visible_elements)} visible, {len(interactive_elements)} interactive out of {len(element_ctx['all_elements'])} total"
+            
+            for elem in element_ctx['all_elements'][:5]:  # Show first 5 elements in detail
+                priority_indicator = "🎯 HIGH PRIORITY" if elem.get('priority_score', 0) > 15 else "📍 NORMAL"
+                visibility_indicator = "👁️ VISIBLE" if elem.get('is_visible') else "👻 HIDDEN"
+                interactive_indicator = "🖱️ INTERACTIVE" if elem.get('is_interactive') else "📄 STATIC"
+                
+                history_text += f"\n  {priority_indicator} Element {elem['index']}: {elem['element_summary']}"
+                history_text += f"\n    Status: {visibility_indicator} | {interactive_indicator} | Score: {elem.get('priority_score', 0)}"
+                
+                # Show position info if available
+                if elem.get('position'):
+                    pos = elem['position']
+                    history_text += f"\n    Position: ({pos.get('x', 0)}, {pos.get('y', 0)}) Size: {pos.get('width', 0)}x{pos.get('height', 0)}"
+                
+                history_text += f"\n    Best Selectors: {', '.join(elem['suggested_selectors'][:3])}"
+                
+                if elem.get('interactive_indicators'):
+                    history_text += f"\n    Interaction Methods: {', '.join(elem['interactive_indicators'][:4])}"
+                
+                if elem.get('attribute_matches_summary'):
+                    history_text += f"\n    Match Details: {', '.join(elem['attribute_matches_summary'][:2])}"
+            
+            if element_ctx.get('total_matches', 0) > 5:
+                history_text += f"\n  ... and {element_ctx['total_matches'] - 5} more elements"
+        
+        # Add recommended selectors with priority guidance
+        if element_ctx.get('all_suggested_selectors'):
+            history_text += f"\n• 🎯 TOP RECOMMENDED SELECTORS FOR INTERACTION:"
+            visible_elem_selectors = []
+            other_selectors = []
+            
+            # Separate selectors from visible vs hidden elements
+            for elem in element_ctx['all_elements'][:5]:
+                if elem.get('is_visible') and elem.get('suggested_selectors'):
+                    visible_elem_selectors.extend(elem['suggested_selectors'][:2])
+                elif elem.get('suggested_selectors'):
+                    other_selectors.extend(elem['suggested_selectors'][:1])
+            
+            # Show visible element selectors first
+            if visible_elem_selectors:
+                history_text += f"\n  🌟 FROM VISIBLE ELEMENTS (RECOMMENDED):"
+                for i, selector in enumerate(visible_elem_selectors[:5], 1):
+                    history_text += f"\n    {i}. {selector}"
+            
+            # Show other selectors
+            if other_selectors:
+                history_text += f"\n  � OTHER AVAILABLE SELECTORS:"
+                for i, selector in enumerate(other_selectors[:3], 1):
+                    history_text += f"\n    {i}. {selector}"
+        
+        history_text += f"\n💡 SMART INTERACTION TIPS:"
+        history_text += f"\n  • Prioritize selectors from VISIBLE and INTERACTIVE elements"
+        history_text += f"\n  • Use HIGH PRIORITY elements first - they're most likely your target"
+        history_text += f"\n  • Check element position if multiple matches exist"
+        history_text += f"\n  • Consider element interaction methods (click, fill, press, etc.)"
         
         # Debug output
-        print(f"🤖 ENHANCED HISTORY FOR AGENT:")
-        print(f"   Found element context: {element_ctx}")
+        print(f"🤖 COMPREHENSIVE ELEMENT CONTEXT FOR AGENT:")
+        print(f"   Search Text: '{element_ctx['text']}'")
+        print(f"   Total Matches: {element_ctx.get('total_matches', 0)}")
+        print(f"   Available Selectors: {len(element_ctx.get('all_suggested_selectors', []))}")
         print(f"   Enhanced history length: {len(history_text)} chars")
-        print(f"   History ends with: ...{history_text[-200:]}")
+        print(f"   Context includes: {len(element_ctx.get('all_elements', []))} detailed elements")
     
     # MODIFIED: Capture token usage from agent action with error handling
     try:
@@ -305,46 +756,146 @@ def execute_action_node(state: AgentState) -> AgentState:
             state['results'].extend(items)
             push_status(job_id, "partial_result", {"new_items_found": len(items), "total_items": len(state['results'])})
         elif action_type == "extract_correct_selector_using_text":
-            soup = BeautifulSoup(page.content(), 'html.parser')
-            element = soup.find_all(string=re.compile(rf"{action.get("text")}"))
-            if element:
-                correct_element = element[0].find_parent()
-                if correct_element and correct_element.find_parent():
-                    correct_element = correct_element.find_parent()
-                if correct_element:
-                    # Extract useful selector information
-                    tag_name = correct_element.name
-                    element_class = correct_element.get('class') or []
-                    element_id = correct_element.get('id') or ''
-                    
-                    # Build a useful selector
-                    selector_parts = [tag_name]
-                    if element_id:
-                        selector = f"#{element_id}"
-                    elif element_class:
-                        selector = f".{'.'.join(element_class)}"
-                    else:
-                        # Fallback to tag name with text content
-                        selector = f"{tag_name}:has-text('{action.get('text')}')"
-                    
-                    # Store element context for the agent to use
-                    state['found_element_context'] = {
-                        "text": action.get('text'),
-                        "selector": selector,
-                        "nested_element": str(correct_element)
-                    }
-                    
-                    # Add detailed context to history
-                    state['history'].append(f"Step {state['step']}: ✅ FOUND TARGET ELEMENT WITH PARENTS! Text: '{action.get('text')}', Nested Element: '{correct_element}'. NEXT ACTION: Use this exact selector with parents two level up '{selector}' to interact with the element (click, fill, press, etc.).")
+            search_text = action.get("text", "")
+            if not search_text:
+                state['history'].append(f"Step {state['step']}: ❌ FAILED - No text provided for element search")
+                raise ValueError("No text provided for extract_correct_selector_using_text action")
+            
+            # Use live search to find elements in the current DOM (including dynamic content)
+            result = find_elements_with_text_live(page, search_text)
 
-                    # Debug output
-                    print(f"🔍 ELEMENT FOUND DEBUG:")
-                    print(f"   Text: {action.get('text')}")
-                    print(f"   Element stored in context: {state['found_element_context']}")
-                    print(f"   History updated: {state['history'][-1]}")
+            if result:
+                # Store ALL matched elements context for the agent to use
+                all_elements_context = []
+                all_selectors = []
+                
+                for i, match in enumerate(result):
+                    element_html = match.get('outer_html', 'N/A')
+                    suggested_selectors = match.get('suggested_selectors', [])
+                    matches = match.get('matches', [])
+                    tag_name = match.get('tag_name', 'unknown')
+                    is_visible = match.get('is_visible', False)
+                    is_interactive = match.get('is_interactive', False)
+                    is_clickable = match.get('is_clickable', False)
+                    interaction_methods = match.get('interaction_methods', [])
+                    position = match.get('position', {})
                     
-                    # Don't increment step here - let the normal flow handle it
-                    # The agent will see this context in the next reasoning cycle
+                    # Collect all selectors from all matches
+                    all_selectors.extend(suggested_selectors)
+                    
+                    # Enhanced interactive indicators from live analysis
+                    interactive_indicators = interaction_methods.copy()
+                    if is_visible:
+                        interactive_indicators.append("visible")
+                    if is_interactive:
+                        interactive_indicators.append("interactive")
+                    if is_clickable:
+                        interactive_indicators.append("clickable")
+                    
+                    # Analyze matches for better context
+                    attribute_matches = []
+                    for match_info in matches:
+                        if match_info['type'] == 'attribute':
+                            match_desc = f"{match_info['name']}"
+                            if match_info.get('nameMatch') and match_info.get('valueMatch'):
+                                match_desc += " (both name & value match)"
+                            elif match_info.get('nameMatch'):
+                                match_desc += " (attribute name match)"
+                            else:
+                                match_desc += " (attribute value match)"
+                            attribute_matches.append(match_desc)
+                        else:
+                            attribute_matches.append(f"{match_info['type']}: {match_info.get('value', '')[:30]}...")
+                    
+                    # Use existing priority score or calculate one
+                    priority_score = match.get('priority_score', 0)
+                    
+                    # Visibility and position info
+                    visibility_info = "visible" if is_visible else "hidden"
+                    position_info = f"@{position.get('x', 0)},{position.get('y', 0)}" if position else ""
+                    
+                    # Create detailed context for each element
+                    element_context = {
+                        "index": i + 1,
+                        "tag_name": tag_name,
+                        "element_html": element_html[:500] + "..." if len(element_html) > 500 else element_html,
+                        "suggested_selectors": suggested_selectors,
+                        "matched_attributes": matches,  # Keep original match format
+                        "interactive_indicators": interactive_indicators,
+                        "attribute_matches_summary": attribute_matches,
+                        "element_summary": f"{tag_name} ({visibility_info}, {', '.join(interactive_indicators[:3]) if interactive_indicators else 'static'}) - {len(matches)} matches {position_info}",
+                        "priority_score": priority_score,
+                        "is_visible": is_visible,
+                        "is_interactive": is_interactive,
+                        "is_clickable": is_clickable,
+                        "position": position
+                    }
+                    all_elements_context.append(element_context)
+                
+                # Sort elements by priority (most likely to be the target first)
+                all_elements_context.sort(key=lambda x: x['priority_score'], reverse=True)
+                
+                # Remove duplicate selectors while preserving order
+                unique_selectors = list(dict.fromkeys(all_selectors))
+                
+                # Store comprehensive element context for the agent
+                state['found_element_context'] = {
+                    "text": search_text,
+                    "total_matches": len(result),
+                    "all_elements": all_elements_context,
+                    "all_suggested_selectors": unique_selectors[:10],  # Top 10 unique selectors
+                    "summary": f"Found {len(result)} elements containing '{search_text}'"
+                }
+                
+                # Create detailed history entry with all context
+                history_details = []
+                for i, elem_ctx in enumerate(all_elements_context[:5]):  # Show first 5 in history
+                    priority_indicator = "🎯 HIGH PRIORITY" if elem_ctx.get('priority_score', 0) > 10 else "📍"
+                    selectors_str = ", ".join(elem_ctx['suggested_selectors'][:2])  # Top 2 selectors per element
+                    interactive_info = f" ({', '.join(elem_ctx['interactive_indicators'])})" if elem_ctx['interactive_indicators'] else ""
+                    history_details.append(f"  {priority_indicator} {i+1}. {elem_ctx['element_summary']}{interactive_info}")
+                    history_details.append(f"     Selectors: [{selectors_str}]")
+                
+                if len(result) > 5:
+                    history_details.append(f"  📋 ... and {len(result) - 5} more elements (use top priority ones first)")
+                
+                visible_count = sum(1 for elem in all_elements_context if elem.get('is_visible', False))
+                interactive_count = sum(1 for elem in all_elements_context if elem.get('is_interactive', False))
+                
+                history_entry = f"Step {state['step']}: ✅ FOUND {len(result)} TARGET ELEMENTS! Text: '{search_text}'"
+                history_entry += f"\n📊 LIVE ANALYSIS: {visible_count} visible, {interactive_count} interactive elements"
+                history_entry += "\n" + "\n".join(history_details)
+                history_entry += f"\n🎯 TOP RECOMMENDED SELECTORS: {', '.join(unique_selectors[:5])}"
+                history_entry += f"\n💡 NEXT ACTION: Choose a selector from VISIBLE/INTERACTIVE elements for best results!"
+                history_entry += f"\n🔍 TIP: Prioritize elements marked as 'HIGH PRIORITY' - they're most likely to be your target"
+                
+                state['history'].append(history_entry)
+
+                # Enhanced debug output
+                print(f"🔍 LIVE ELEMENT SEARCH DEBUG:")
+                print(f"   Search Text: '{search_text}'")
+                print(f"   Total Matches: {len(result)}")
+                print(f"   Visible Elements: {visible_count}")
+                print(f"   Interactive Elements: {interactive_count}")
+                print(f"   Unique Selectors: {len(unique_selectors)}")
+                print(f"   Top 3 Selectors: {unique_selectors[:3]}")
+                print(f"   Elements by Priority (Live Analysis):")
+                for i, elem in enumerate(all_elements_context[:3]):  # Show first 3 detailed
+                    priority_icon = "🎯" if elem.get('priority_score', 0) > 15 else "📍"
+                    visibility_icon = "👁️" if elem.get('is_visible') else "👻"
+                    interactive_icon = "🖱️" if elem.get('is_interactive') else "📄"
+                    position_info = f"@{elem.get('position', {}).get('x', 0)},{elem.get('position', {}).get('y', 0)}" if elem.get('position') else ""
+                    
+                    print(f"     {priority_icon}{visibility_icon}{interactive_icon} {i+1}. {elem['tag_name']} (Score: {elem.get('priority_score', 0)}) - {len(elem['matched_attributes'])} matches {position_info}")
+                    print(f"        Selectors: {elem['suggested_selectors'][:2]}")
+                    if elem['interactive_indicators']:
+                        print(f"        Capabilities: {', '.join(elem['interactive_indicators'][:4])}")
+                print(f"   🤖 Agent Context: {len(all_elements_context)} prioritized elements with live DOM analysis")
+            else:
+                # No elements found
+                state['history'].append(f"Step {state['step']}: ❌ NO ELEMENTS FOUND! Text: '{search_text}' - No elements contain this text in their attributes")
+                print(f"🔍 ELEMENT SEARCH DEBUG: No elements found containing '{search_text}'")
+
         elif action_type == "close_popup":
             soup = BeautifulSoup(page.content(), 'html.parser')
 

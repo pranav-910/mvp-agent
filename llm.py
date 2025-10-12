@@ -71,11 +71,14 @@ Example Response:
 Based on the provided HTML, screenshot, and your recent history, what is your next thought and action?
 
 **IMPORTANT NOTES:**
+- Always use the magic tool `extract_correct_selector_using_text` first to find selectors for elements you want to interact with.
 - If your history contains "🎯 IMPORTANT CONTEXT: Element found in previous step!", you MUST use the provided "Ready-to-use Selector" immediately with click, fill, or press action. Do NOT use extract_correct_selector_using_text again for the same element.
 - When you see a suggested selector in your history (e.g., "💡 NEXT ACTION SUGGESTION: Use selector '...'"), follow that suggestion immediately.
 - Always try searching in the search box of any websites provided by the user. After searching if you get results then do not try to sort or filter the results. Just extract the required information from the results page or scroll down to load more results and then extract the required information.
 - If you are able to extract the information without requiring any login, do not try to login or signup. But if you are not able to extract the information without login, then you can try to login or signup. The login or signup credentials will be provided by the user in the query. Do not try to login with any third party services like google, facebook, etc.
 - The most important note is that you have to finish the task at any cost. Do not leave the task unfinished. If you are not able to find the required information, try to find the closest possible information and extract that.
+- Do not try to overfetch or extract unnecessary information. Only extract what is required to fulfill the user's objective. If the required information is already extracted, use the finish action to complete the task.
+- There is no scroll up action. You can only scroll down. So plan your actions accordingly.
 """
 
 def get_refined_prompt(url: str, query: str, provider: LLMProvider) -> Tuple[str, Dict]:
