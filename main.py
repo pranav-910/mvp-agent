@@ -1,5 +1,6 @@
 import asyncio
 import platform
+import re
 import uuid
 import json
 import time
@@ -39,7 +40,7 @@ TOKEN_COSTS = {
         "claude-3-haiku-20240307": {"input": 0.25, "output": 1.25},
         "claude-3-5-haiku-20241022": {"input": 0.8, "output": 4.0},
         "claude-sonnet-4-5-20250929": {"input": 3.0, "output": 15.0},
-        "claude-3.5-sonnet-20240620": {"input": 3.0, "output": 15.0}
+        "claude-3-5-sonnet-20240620": {"input": 3.0, "output": 15.0}
     },
     "openai": {
         "gpt-4o": {"input": 5.0, "output": 15.0}
@@ -165,8 +166,25 @@ class AgentState(TypedDict):
 
 # --- LangGraph Nodes ---
 def navigate_to_page(state: AgentState) -> AgentState:
-    state['page'].goto(state['query'], wait_until='domcontentloaded', timeout=60000)
-    push_status(state['job_id'], "navigation_complete", {"url": state['query']})
+    try:
+        state['page'].goto(state['query'], wait_until='domcontentloaded', timeout=60000)
+        push_status(state['job_id'], "navigation_complete", {"url": state['query']})
+    except Exception as e:
+        push_status(state['job_id'], "navigation_failed", {"url": state['query'], "error": str(e)})
+        print(f"Navigation failed: {e}")
+        # Still continue with the process even if navigation partially fails
+    
+    try:
+        inputs = state['page'].query_selector_all('input')
+        for inp in inputs:
+            try:
+                if inp.is_enabled() and inp.is_visible():
+                    inp.fill("")
+            except Exception as e:
+                print(f"Failed to clear input field: {e}")
+    except Exception as e:
+        print(f"Failed to clear input fields: {e}")
+
     return state
 
 def agent_reasoning_node(state: AgentState) -> AgentState:
@@ -174,9 +192,19 @@ def agent_reasoning_node(state: AgentState) -> AgentState:
     push_status(job_id, "agent_step", {"step": state['step'], "max_steps": state['max_steps']})
     
     screenshot_path = state['job_artifacts_dir'] / f"{state['step']:02d}_step.png"
-    state['page'].screenshot(path=screenshot_path)
-    resize_image_if_needed(screenshot_path)
-    state['screenshots'].append(f"screenshots/{job_id}/{state['step']:02d}_step.png")
+    try:
+        # Add timeout and error handling for screenshot
+        state['page'].screenshot(path=screenshot_path, timeout=10000)  # 10 second timeout
+        resize_image_if_needed(screenshot_path)
+        state['screenshots'].append(f"screenshots/{job_id}/{state['step']:02d}_step.png")
+        print(f"Screenshot saved: {screenshot_path}")
+    except Exception as e:
+        # If screenshot fails, create a placeholder and continue
+        push_status(job_id, "screenshot_failed", {"error": str(e), "step": state['step']})
+        print(f"Screenshot failed at step {state['step']}: {e}")
+        # Create empty file to avoid breaking the flow
+        screenshot_path.touch()
+        state['screenshots'].append(f"screenshots/{job_id}/{state['step']:02d}_step.png")
 
     # Enhanced history formatting with element context
     history_text = "\n".join(state['history'])
@@ -186,11 +214,7 @@ def agent_reasoning_node(state: AgentState) -> AgentState:
         element_ctx = state['found_element_context']
         history_text += f"\n\n🎯 IMPORTANT CONTEXT: Element found in previous step!"
         history_text += f"\n• Target Text: '{element_ctx['text']}'"
-        history_text += f"\n• Ready-to-use Selector: '{element_ctx['selector']}'"
-        history_text += f"\n• Element Type: {element_ctx['tag_name']}"
-        history_text += f"\n• Classes: {element_ctx['classes']}"
-        history_text += f"\n• ID: {element_ctx['id']}"
-        history_text += f"\n\n💡 NEXT ACTION SUGGESTION: Use selector '{element_ctx['selector']}' with click, fill, or press action."
+        history_text += f"\n• Nested Element: '{element_ctx['nested_element']}'"
         
         # Debug output
         print(f"🤖 ENHANCED HISTORY FOR AGENT:")
@@ -198,27 +222,57 @@ def agent_reasoning_node(state: AgentState) -> AgentState:
         print(f"   Enhanced history length: {len(history_text)} chars")
         print(f"   History ends with: ...{history_text[-200:]}")
     
-    # MODIFIED: Capture token usage from agent action
-    action_response, usage = get_agent_action(
-        query=state['refined_query'],
-        url=state['page'].url,
-        html=state['page'].content(),
-        provider=state['provider'],
-        screenshot_path=screenshot_path,
-        history=history_text
-    )
-    
-    # NEW: Store usage for this step
-    state['token_usage'].append({
-        "task": f"agent_step_{state['step']}",
-        **usage
-    })
+    # MODIFIED: Capture token usage from agent action with error handling
+    try:
+        action_response, usage = get_agent_action(
+            query=state['refined_query'],
+            url=state['page'].url,
+            html=state['page'].content(),
+            provider=state['provider'],
+            screenshot_path=screenshot_path,
+            history=history_text
+        )
+        
+        # NEW: Store usage for this step
+        state['token_usage'].append({
+            "task": f"agent_step_{state['step']}",
+            **usage
+        })
 
-    push_status(job_id, "agent_thought", {
-        "thought": action_response.get("thought", "No thought provided."),
-        "usage": usage
-    })
-    state['last_action'] = action_response.get("action", {"type": "finish", "reason": "Agent failed to produce a valid action."})
+        push_status(job_id, "agent_thought", {
+            "thought": action_response.get("thought", "No thought provided."),
+            "usage": usage
+        })
+        
+        # Validate that we have a proper action
+        if not action_response or not isinstance(action_response, dict):
+            raise ValueError("Invalid action response format")
+            
+        action = action_response.get("action")
+        if not action or not isinstance(action, dict) or not action.get("type"):
+            raise ValueError("Missing or invalid action in response")
+            
+        state['last_action'] = action
+        
+    except Exception as e:
+        # Handle LLM parsing errors gracefully
+        error_msg = f"Failed to get agent action: {str(e)}"
+        push_status(job_id, "agent_error", {"error": error_msg, "step": state['step']})
+        print(f"Agent reasoning error at step {state['step']}: {error_msg}")
+        
+        # Provide a default action to continue or finish
+        state['last_action'] = {
+            "type": "finish", 
+            "reason": f"Agent reasoning failed: {error_msg}"
+        }
+        
+        # Still record some usage info if available
+        state['token_usage'].append({
+            "task": f"agent_step_{state['step']}_failed",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "error": error_msg
+        })
     
     # Clear found element context after agent has processed it
     if state.get('found_element_context'):
@@ -252,9 +306,11 @@ def execute_action_node(state: AgentState) -> AgentState:
             push_status(job_id, "partial_result", {"new_items_found": len(items), "total_items": len(state['results'])})
         elif action_type == "extract_correct_selector_using_text":
             soup = BeautifulSoup(page.content(), 'html.parser')
-            element = soup.find(string=action.get("text"))
+            element = soup.find_all(string=re.compile(rf"{action.get("text")}"))
             if element:
-                correct_element = element.find_parent()
+                correct_element = element[0].find_parent()
+                if correct_element and correct_element.find_parent():
+                    correct_element = correct_element.find_parent()
                 if correct_element:
                     # Extract useful selector information
                     tag_name = correct_element.name
@@ -273,30 +329,50 @@ def execute_action_node(state: AgentState) -> AgentState:
                     
                     # Store element context for the agent to use
                     state['found_element_context'] = {
-                        'selector': selector,
-                        'text': action.get('text'),
-                        'tag_name': tag_name,
-                        'classes': element_class,
-                        'id': element_id
+                        "text": action.get('text'),
+                        "selector": selector,
+                        "nested_element": str(correct_element)
                     }
                     
                     # Add detailed context to history
-                    state['history'].append(f"Step {state['step']}: ✅ FOUND TARGET ELEMENT! Text: '{action.get('text')}', Tag: '{tag_name}', Selector: '{selector}'. NEXT ACTION: Use this exact selector '{selector}' to interact with the element (click, fill, press, etc.).")
-                    
+                    state['history'].append(f"Step {state['step']}: ✅ FOUND TARGET ELEMENT WITH PARENTS! Text: '{action.get('text')}', Nested Element: '{correct_element}'. NEXT ACTION: Use this exact selector with parents two level up '{selector}' to interact with the element (click, fill, press, etc.).")
+
                     # Debug output
                     print(f"🔍 ELEMENT FOUND DEBUG:")
                     print(f"   Text: {action.get('text')}")
-                    print(f"   Selector: {selector}")
                     print(f"   Element stored in context: {state['found_element_context']}")
                     print(f"   History updated: {state['history'][-1]}")
                     
                     # Don't increment step here - let the normal flow handle it
                     # The agent will see this context in the next reasoning cycle
-                else:
-                    raise ValueError(f"No parent element found for text '{action.get('text')}'.")
-            else:
-                raise ValueError(f"No element found with text '{action.get('text')}'.")
-        
+        elif action_type == "close_popup":
+            soup = BeautifulSoup(page.content(), 'html.parser')
+
+            elements = soup.find_all(class_=re.compile(r'overlay'))
+            for el in elements:
+                classname = el.get('class')
+                print(classname)
+                if classname:
+                    for cls in classname:
+                        try:
+                            page.evaluate(f"document.querySelector('.{cls}')?.click()")
+                        except Exception as e:
+                            print(f"Failed to click on .{cls}: {e}")
+
+            time.sleep(5)
+
+            inputs = page.query_selector_all('input')
+
+            for inp in inputs:
+                try:
+                    if inp.is_enabled() and inp.is_visible():
+                        inp.fill("")
+                except Exception as e:
+                    print(f"Failed to clear input fields: {e}")
+
+            raise ValueError(f"No parent element found for text '{action.get('text')}'.")
+        else:
+            raise ValueError(f"No element found with text '{action.get('text')}'.")
         page.wait_for_timeout(2000)
         state['history'].append(f"Step {state['step']}: Action `{json.dumps(action)}` executed successfully.")
 
@@ -364,7 +440,7 @@ def run_job(job_id: str, payload: dict):
                 top_k=payload["top_k"], provider=provider,
                 refined_query=refined_query, results=[], screenshots=[],
                 job_artifacts_dir=SCREENSHOTS_DIR / job_id,
-                step=1, max_steps=20, last_action={},
+                step=1, max_steps=100, last_action={},
                 history=[],
                 token_usage=[], # Initialize empty token usage list
                 found_element_context={} # Initialize empty element context
@@ -372,7 +448,7 @@ def run_job(job_id: str, payload: dict):
             initial_state['job_artifacts_dir'].mkdir(exist_ok=True)
             
             # graph_app.get_graph().draw_png()
-            final_state = graph_app.invoke(initial_state, {"recursion_limit": 40})
+            final_state = graph_app.invoke(initial_state, {"recursion_limit": 200})
 
             final_result = {"job_id": job_id, "results": final_state['results'], "screenshots": final_state['screenshots']}
         except Exception as e:

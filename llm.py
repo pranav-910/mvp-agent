@@ -36,8 +36,6 @@ You operate in a step-by-step manner. At each step, analyze the current state of
 
 **User's Objective:** "{query}"
 **Current URL:** {url}
-**HTML Content:**
-{html}
 
 **Recent Action History (Memory):**
 {history}
@@ -53,6 +51,7 @@ You operate in a step-by-step manner. At each step, analyze the current state of
 -   `{{"type": "scroll", "direction": "down"}}`: To scroll the page and reveal more content.
 -   `{{"type": "extract", "items": [{{"title": "...", "price": "...", "url": "...", "snippet": "..."}}]}}`: To extract structured data from the CURRENT VIEW.
 -   `{{"type": "finish", "reason": "<summary_of_completion>"}}`: To end the mission when the objective is fully met.
+-   `{{"type": "close_popup"}}`: To close a popup or modal dialog.
 
 **Magic Tools (Action JSON format):**
 -   `{{"type": "extract_correct_selector_using_text", "text": "Exact text on button, div, span, link, etc."}}`: Use this to find the correct CSS selector for an element by its exact text content. This is useful when you know what you want to click but don't know or unable to find the selector. You should heavily rely on this tool when you think that the element you want to interact with is present on the page but you can't find its selector without using the above available tools.
@@ -72,9 +71,11 @@ Example Response:
 Based on the provided HTML, screenshot, and your recent history, what is your next thought and action?
 
 **IMPORTANT NOTES:**
-- If any popup appears on the page, use only the "extract_correct_selector_using_text" action to close it by identifying the correct selector using the exact text on the popup's close button.
 - If your history contains "🎯 IMPORTANT CONTEXT: Element found in previous step!", you MUST use the provided "Ready-to-use Selector" immediately with click, fill, or press action. Do NOT use extract_correct_selector_using_text again for the same element.
 - When you see a suggested selector in your history (e.g., "💡 NEXT ACTION SUGGESTION: Use selector '...'"), follow that suggestion immediately.
+- Always try searching in the search box of any websites provided by the user. After searching if you get results then do not try to sort or filter the results. Just extract the required information from the results page or scroll down to load more results and then extract the required information.
+- If you are able to extract the information without requiring any login, do not try to login or signup. But if you are not able to extract the information without login, then you can try to login or signup. The login or signup credentials will be provided by the user in the query. Do not try to login with any third party services like google, facebook, etc.
+- The most important note is that you have to finish the task at any cost. Do not leave the task unfinished. If you are not able to find the required information, try to find the closest possible information and extract that.
 """
 
 def get_refined_prompt(url: str, query: str, provider: LLMProvider) -> Tuple[str, Dict]:
@@ -85,18 +86,35 @@ def get_refined_prompt(url: str, query: str, provider: LLMProvider) -> Tuple[str
 
 def get_agent_action(query: str, url: str, html: str, provider: LLMProvider, screenshot_path: Path, history: str) -> Tuple[dict, Dict]:
     """Gets the next thought and action from the agent, and returns token usage."""
-    prompt = AGENT_PROMPT.format(query=query, url=url, html=html[:20000], history=history or "No actions taken yet.")
+    prompt = AGENT_PROMPT.format(query=query, url=url, history=history or "No actions taken yet.")
     system_prompt = "You are an autonomous web agent. Respond ONLY with the JSON object containing your thought and action."
 
-    response_text, usage = get_llm_response(system_prompt, prompt, provider, images=[screenshot_path])
-    
     try:
+        response_text, usage = get_llm_response(system_prompt, prompt, provider, images=[screenshot_path])
+        
+        if not response_text or not response_text.strip():
+            raise ValueError("Empty response from LLM")
+        
         action = extract_json_from_response(response_text)
+        
+        # Validate the action structure
+        if not isinstance(action, dict):
+            raise ValueError("Response is not a dictionary")
+        
+        if "action" not in action:
+            # If no action field, try to construct one from the response
+            action["action"] = {"type": "finish", "reason": "No action specified in response"}
+        
         return action, usage
-    except ValueError:
-        error_action = {"thought": "Error: Could not parse a valid JSON action from the model's response.", "action": {"type": "finish"}}
-        # Return zero usage for parsing errors as the API call was made
-        error_usage = {"input_tokens": usage.get("input_tokens", 0), "output_tokens": 0} 
+        
+    except Exception as e:
+        print(f"Error in get_agent_action: {e}")
+        error_action = {
+            "thought": f"Error: Could not parse a valid JSON action from the model's response. {str(e)}", 
+            "action": {"type": "finish", "reason": f"Parsing failed: {str(e)}"}
+        }
+        # Return actual usage if available, otherwise zeros
+        error_usage = {"input_tokens": usage.get("input_tokens", 0) if 'usage' in locals() else 0, "output_tokens": 0} 
         return error_action, error_usage
 
 
@@ -117,8 +135,6 @@ def get_llm_response(
         #     with open(img_path, "rb") as f: img_data = base64.b64encode(f.read()).decode("utf-8")
         #     messages[0]["content"].append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_data}})
 
-        print(images)
-
         if images:
             last_image_path = images[-1]
             if last_image_path:
@@ -127,7 +143,16 @@ def get_llm_response(
 
         response = anthropic_client.messages.create(model=ANTHROPIC_MODEL, max_tokens=2048, system=system_prompt, messages=messages)
         usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
-        return response.content[0].text, usage
+        
+        # Handle potential None response content
+        if not response.content or len(response.content) == 0:
+            return "", usage
+        
+        content = response.content[0]
+        if hasattr(content, 'text'):
+            return content.text or "", usage
+        else:
+            return str(content), usage
 
     elif provider == LLMProvider.OPENAI:
         if not openai_client: raise ValueError("OpenAI client not initialized.")
@@ -140,7 +165,10 @@ def get_llm_response(
         response = openai_client.chat.completions.create(model=OPENAI_MODEL, max_tokens=2048, messages=[{"role": "system", "content": system_prompt}, *messages])
         if response.usage:
             usage = {"input_tokens": response.usage.prompt_tokens, "output_tokens": response.usage.completion_tokens}
-        return response.choices[0].message.content, usage
+        
+        # Handle potential None response content
+        content = response.choices[0].message.content
+        return content or "", usage
 
     elif provider == LLMProvider.GROQ:
         if not groq_client: raise ValueError("Groq client not initialized.")
@@ -149,7 +177,10 @@ def get_llm_response(
         response = groq_client.chat.completions.create(model=GROQ_MODEL, max_tokens=2048, messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}])
         if response.usage:
              usage = {"input_tokens": response.usage.prompt_tokens, "output_tokens": response.usage.completion_tokens}
-        return response.choices[0].message.content, usage
+        
+        # Handle potential None response content
+        content = response.choices[0].message.content
+        return content or "", usage
 
     else:
         raise ValueError(f"Unsupported LLM provider: {provider}")
@@ -157,10 +188,49 @@ def get_llm_response(
 
 def extract_json_from_response(text: str) -> Union[dict, list]:
     """Robustly extracts a JSON object or array from a string."""
-    match = re.search(r'\{.*\}', text, re.DOTALL)
-    if match:
+    if not text or not text.strip():
+        raise ValueError("Empty response from LLM")
+    
+    # Clean the text first
+    text = text.strip()
+    
+    # Try multiple regex patterns to find JSON
+    patterns = [
+        r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}',  # More specific nested JSON
+        r'\{.*?\}',  # Non-greedy match
+        r'\{.*\}',   # Original greedy match
+    ]
+    
+    for pattern in patterns:
+        matches = re.findall(pattern, text, re.DOTALL)
+        for match in matches:
+            try:
+                parsed = json.loads(match)
+                # Validate that it has the expected structure
+                if isinstance(parsed, dict) and ('thought' in parsed or 'action' in parsed):
+                    return parsed
+            except json.JSONDecodeError:
+                continue
+    
+    # If no valid JSON found, try to extract just the content between first { and last }
+    start = text.find('{')
+    end = text.rfind('}')
+    if start != -1 and end != -1 and end > start:
         try:
-            return json.loads(match.group(0))
+            candidate = text[start:end+1]
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
         except json.JSONDecodeError:
-            raise ValueError("Found a JSON-like structure but could not parse it.")
-    raise ValueError("No JSON object found in the response.")
+            pass
+    
+    # Last resort: try to create a basic structure from any text
+    if text:
+        print(f"DEBUG: Failed to parse JSON from response: {text[:200]}...")
+        # Return a basic error structure
+        return {
+            "thought": f"Failed to parse response: {text[:100]}...",
+            "action": {"type": "finish", "reason": "JSON parsing failed"}
+        }
+    
+    raise ValueError("No valid JSON object found in the response.")
